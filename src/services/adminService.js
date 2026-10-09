@@ -5,20 +5,16 @@ const { parsePhoneNumber } = require('../utils/helpers');
 
 /**
  * Returns true when jid belongs to a configured admin.
- * Explicit validation: if parsePhoneNumber returns an empty string
- * (e.g. jid is null / malformed) we short-circuit to false rather
- * than letting an empty string match accidentally.
  */
 function isAdmin(jid) {
   const phone = parsePhoneNumber(jid ?? '');
   if (!phone) return false;
-  return config.ADMIN_IDS.includes(phone);
+  const adminIds = Array.isArray(config.ADMIN_IDS) ? config.ADMIN_IDS : [];
+  return adminIds.includes(phone);
 }
 
 /**
  * Appends an entry to admin_logs.
- * Failures are logged as warnings — a missed audit row must never
- * crash the bot.
  */
 function logAction(adminJid, action, target = '', details = '') {
   try {
@@ -34,8 +30,6 @@ function logAction(adminJid, action, target = '', details = '') {
 
 /**
  * Returns aggregate counts for the admin stats panel.
- * Each query is guarded individually so one broken table never
- * prevents the other counts from being returned.
  */
 function getStats() {
   let users = 0;
@@ -52,7 +46,8 @@ function getStats() {
     pendingDeposits =
       db.get(
         `SELECT COUNT(*) AS count FROM deposits
-         WHERE status IN ('PENDING', 'AI_REVIEW', 'MANUAL_REVIEW')`
+         WHERE status IN ('PENDING', 'AI_REVIEW', 'MANUAL_REVIEW')
+           AND COALESCE(is_deleted, 0) = 0`
       )?.count ?? 0;
   } catch (err) {
     logger.error({ err: err.message }, 'adminService.getStats: deposits count failed');
@@ -72,8 +67,6 @@ function getStats() {
 
 /**
  * Returns an array of every user JID in the DB.
- * Returns an empty array on DB failure so broadcast callers
- * receive a safe iterable.
  */
 function getAllUserJids() {
   try {
@@ -86,13 +79,22 @@ function getAllUserJids() {
 
 /**
  * Sends a text message to every configured admin.
- * Uses Promise.allSettled so one failed delivery never blocks others.
  */
 async function notifyAdmins(sock, text) {
+  if (!sock || typeof sock.sendMessage !== 'function') {
+    logger.error('adminService.notifyAdmins called without valid socket instance');
+    return;
+  }
+
+  const adminIds = Array.isArray(config.ADMIN_IDS) ? config.ADMIN_IDS : [];
   await Promise.allSettled(
-    config.ADMIN_IDS.map((adminId) =>
-      sock.sendMessage(`${adminId}@s.whatsapp.net`, { text })
-    )
+    adminIds.map(async (adminId) => {
+      try {
+        await sock.sendMessage(`${adminId}@s.whatsapp.net`, { text });
+      } catch (err) {
+        logger.warn({ err: err.message, adminId }, 'adminService.notifyAdmins failed for single admin');
+      }
+    })
   );
 }
 

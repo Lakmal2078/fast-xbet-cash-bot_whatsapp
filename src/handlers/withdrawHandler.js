@@ -3,8 +3,8 @@ const templates = require('../templates');
 const withdrawService = require('../services/withdrawService');
 const adminService = require('../services/adminService');
 const userService = require('../services/userService');
-const { withdrawSchema, normalizeAmount } = require('../utils/helpers');
 const logger = require('../utils/logger');
+const { withdrawSchema, normalizeAmount } = require('../utils/helpers');
 
 async function handleWithdrawRequest(sock, jid, text) {
   try {
@@ -17,15 +17,6 @@ async function handleWithdrawRequest(sock, jid, text) {
       return;
     }
 
-    // ── Robust parsing: account number is the first all-digit token after
-    //    [0]=WITHDRAW [1]=playerId [2]=amount — everything before it is the
-    //    bank name (which may contain spaces), everything after is the holder.
-    //
-    //    Example:
-    //      WITHDRAW 123456 5000 Bank of Ceylon 95645895 Nimal Perera
-    //      bodyParts = ['Bank', 'of', 'Ceylon', '95645895', 'Nimal', 'Perera']
-    //      accNumIdx = 3  →  bankName='Bank of Ceylon', accNo='95645895', holder='Nimal Perera'
-    // ──────────────────────────────────────────────────────────────────────────
     const playerId = parts[1];
     const amountRaw = parts[2];
     const bodyParts = parts.slice(3); // everything after WITHDRAW playerId amount
@@ -86,7 +77,7 @@ async function handleWithdrawRequest(sock, jid, text) {
     await sock.sendMessage(jid, { text: templates.withdrawReceived(withdrawal, lang) });
 
   } catch (err) {
-    logger.error({ err: err.message, stack: err.stack }, 'withdrawHandler unexpected error');
+    logger.error({ err: err.message, stack: err.stack, jid }, 'withdrawHandler unexpected error');
     await sock
       .sendMessage(jid, { text: '❌ Withdrawal request processing failed. Please try again or contact admin (send "7").' })
       .catch(() => {});

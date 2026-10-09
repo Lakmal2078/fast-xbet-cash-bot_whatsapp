@@ -41,8 +41,12 @@ const envSchema = z
 
     LOG_LEVEL: z.string().default('info'),
 
-    GROQ_VISION_MODEL: z.string().default('qwen/qwen3.6-27b'),
-    GROQ_CHAT_MODEL: z.string().default('llama-3.1-8b-instant'),
+    GROQ_VISION_MODEL: z.string().default('qwen/qwen3.8-27b'),
+    GROQ_CHAT_MODEL: z.string().default('openai/gpt-oss-20b'),
+
+    AI_CUSTOM_INSTRUCTIONS: z.string().default(''),
+    AI_TEMPERATURE: z.coerce.number().min(0).max(2).default(0.6),
+    AI_MAX_TOKENS: z.coerce.number().int().positive().default(350),
 
     PAIRING_PHONE_NUMBER: z
       .string()

@@ -7,3 +7,5 @@ logs/
 *.sqlite-wal
 *.sqlite-shm
 .DS_Store
+scratch/
+*.zip

@@ -36,6 +36,12 @@ async function notifyAdminsWithImage(sock, deposit, imageBuffer) {
 
 async function handleImageMessage(sock, msg, jid) {
   try {
+    const imageMessage = msg?.message?.imageMessage;
+    if (!imageMessage) {
+      logger.warn({ jid }, 'handleImageMessage called without imageMessage');
+      return;
+    }
+
     const state = db.getState(jid);
     const lang = userService.getLanguage(jid);
 
@@ -43,13 +49,15 @@ async function handleImageMessage(sock, msg, jid) {
     if (state?.step === 'AWAITING_WITHDRAW') {
       let buf = Buffer.alloc(0);
       try {
-        const stream = await downloadContentFromMessage(msg.message.imageMessage, 'image');
-        for await (const chunk of stream) buf = Buffer.concat([buf, chunk]);
+        const stream = await downloadContentFromMessage(imageMessage, 'image');
+        const chunks = [];
+        for await (const chunk of stream) chunks.push(chunk);
+        buf = Buffer.concat(chunks);
       } catch (e) {
         logger.warn({ err: e.message }, 'withdrawal proof image download failed');
       }
 
-      const caption = (msg.message.imageMessage.caption || '').trim();
+      const caption = (imageMessage.caption || '').trim();
       const note =
         `💸 *Withdrawal proof image*\n👤 From: ${jid}` +
         (caption ? `\n📝 Caption: ${caption}` : '');
@@ -87,11 +95,10 @@ async function handleImageMessage(sock, msg, jid) {
       return;
     }
 
-    // ── Image download — enforce size limit *during* streaming to avoid
-    //    loading an oversized image fully into RAM before rejecting it ──
+    // ── Image download — enforce size limit *during* streaming ──
     let buffer;
     try {
-      const stream = await downloadContentFromMessage(msg.message.imageMessage, 'image');
+      const stream = await downloadContentFromMessage(imageMessage, 'image');
       const chunks = [];
       let totalBytes = 0;
       let tooLarge = false;
@@ -100,7 +107,8 @@ async function handleImageMessage(sock, msg, jid) {
         totalBytes += chunk.length;
         if (totalBytes > MAX_IMAGE_SIZE_BYTES) {
           tooLarge = true;
-          break; // stop reading; remaining stream data is discarded
+          if (typeof stream.destroy === 'function') stream.destroy();
+          break;
         }
         chunks.push(chunk);
       }
@@ -117,7 +125,7 @@ async function handleImageMessage(sock, msg, jid) {
       return;
     }
 
-    // ── Image quality pre-validation (before spending API credits) ──
+    // ── Image quality pre-validation ──
     const quality = aiService.checkImageQuality(buffer);
     if (!quality.ok) {
       logger.info({ jid, reason: quality.reason, size: buffer.length }, 'Image quality check failed');
@@ -129,23 +137,23 @@ async function handleImageMessage(sock, msg, jid) {
     }
 
     // ── Caption එකේ Player ID ──
-    const caption = (msg.message.imageMessage.caption || '').trim();
+    const caption = (imageMessage.caption || '').trim();
     const captionIdMatch = caption.match(/\b(\d{5,12})\b/);
     const captionPlayerId = captionIdMatch ? captionIdMatch[1] : null;
 
     const imageHash = sha256Buffer(buffer);
 
-    // ── Exact image hash duplicate check (same image, any user) ──
+    // ── Exact image hash duplicate check ──
     const existing = depositService.findByImageHash(imageHash);
     if (existing) {
       await sock.sendMessage(jid, { text: templates.duplicateSlip(existing.id, lang) });
       return;
     }
 
-    // ── Immediate acknowledgement — reduces spam re-sends ──
+    // ── Immediate acknowledgement ──
     await sock.sendMessage(jid, { text: templates.slipReceivedAnalyzing(lang) });
 
-    // ── AI analyze (fail වුණත් empty return, crash නෑ) ──
+    // ── AI analyze ──
     const aiData = await aiService.analyzeSlipImage(buffer.toString('base64'));
 
     const amount = normalizeAmount(aiData.amount);
@@ -157,7 +165,7 @@ async function handleImageMessage(sock, msg, jid) {
         : selectedBankName || 'Unidentified';
     const reference = aiData.reference || null;
 
-    // ── 24-hour reference duplicate check (any user, same reference) ──
+    // ── 24-hour reference duplicate check ──
     if (reference) {
       const refDup24h = depositService.findByReferenceIn24h(reference);
       if (refDup24h && refDup24h.image_hash !== imageHash) {
@@ -173,7 +181,7 @@ async function handleImageMessage(sock, msg, jid) {
     const crossUserDup = depositService.findByReference(reference, jid);
     const hasCrossUserDup = !!(reference && crossUserDup);
 
-    // ── NEVER REJECT: status තීරණය ──
+    // ── Status තීරණය ──
     const aiFound = !!(
       amount ||
       reference ||
@@ -190,7 +198,7 @@ async function handleImageMessage(sock, msg, jid) {
       status = 'MANUAL_REVIEW';
     }
 
-    // ── Record හදන්න (safe) ──
+    // ── Record හදන්න ──
     const depositId = depositService.createDeposit({
       userJid: jid,
       bankName,
@@ -235,7 +243,6 @@ async function handleImageMessage(sock, msg, jid) {
       expires: Date.now() + config.AWAITING_ID_TIMEOUT_MS
     });
 
-    // AI කියවුණේ නැත්නම් gentle notice (REJECT නෙවෙයි!)
     if (!aiFound) {
       const manualMsg = lang === 'en'
         ? `✅ Receipt photo received and saved (Ref #${deposit.id}).\n\nOur AI could not read this image automatically — our team will review it manually. The slip has already been sent to admin.\n\n📌 Please enter your *1xBet Player ID* (5–12 digits):\n💬 Send "cancel" to exit.`
@@ -246,7 +253,6 @@ async function handleImageMessage(sock, msg, jid) {
 
     await sock.sendMessage(jid, { text: templates.askPlayerId(deposit, lang) });
   } catch (err) {
-    // ── කොහොමහරි යමක් throw වුණත් crash නෑ ──
     logger.error({ err: err.message, stack: err.stack }, 'imageHandler unexpected error');
     await sock
       .sendMessage(jid, {
