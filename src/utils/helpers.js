@@ -1,5 +1,11 @@
 const crypto = require('crypto');
-const { z } = require('zod');
+
+let z = null;
+try {
+  ({ z } = require('zod'));
+} catch {
+  z = null;
+}
 
 const PLAYER_ID_REGEX = /^\d{5,12}$/;
 
@@ -31,7 +37,7 @@ function normalizeAmount(rawAmount) {
 
 function normalizeReference(ref) {
   if (!ref) return null;
-  const s = String(ref).trim();
+  const s = String(ref).trim().replace(/\s+/g, '').toLowerCase();
   return s.length >= 4 ? s : null;
 }
 
@@ -60,18 +66,28 @@ function truncateForLog(value, maxLen = 80) {
   return s.length > maxLen ? s.slice(0, maxLen) + '…' : s;
 }
 
-const aiSlipSchema = z.object({
-  is_payment_related: z.boolean().default(false),
-  bank_name: z.string().nullable().optional(),
-  amount: z.string().nullable().optional(),
-  currency: z.string().nullable().optional(),
-  date_time: z.string().nullable().optional(),
-  reference: z.string().nullable().optional(),
-  sender: z.string().nullable().optional(),
-  receiver: z.string().nullable().optional(),
-  account_number: z.string().nullable().optional(),
-  raw_text: z.string().nullable().optional()
-});
+const aiSlipSchema = z
+  ? z.object({
+      is_payment_related: z.boolean().default(false),
+      bank_name: z.string().nullable().optional(),
+      amount: z.string().nullable().optional(),
+      currency: z.string().nullable().optional(),
+      date_time: z.string().nullable().optional(),
+      reference: z.string().nullable().optional(),
+      sender: z.string().nullable().optional(),
+      receiver: z.string().nullable().optional(),
+      account_number: z.string().nullable().optional(),
+      raw_text: z.string().nullable().optional()
+    })
+  : {
+      safeParse(input) {
+        if (!input || typeof input !== 'object') return { success: false };
+        return {
+          success: true,
+          data: { is_payment_related: false, ...input }
+        };
+      }
+    };
 
 function hasUsefulSlipData(ai) {
   if (!ai) return false;
@@ -116,13 +132,34 @@ function extractFromRawText(raw) {
   return out;
 }
 
-const withdrawSchema = z.object({
-  playerId: z.string().regex(PLAYER_ID_REGEX, 'Invalid Player ID'),
-  amountRaw: z.string().min(1),
-  bankName: z.string().min(2).max(60),
-  accountNumber: z.string().regex(/^\d{5,20}$/, 'Invalid account number'),
-  accountHolder: z.string().min(3).max(100)
-});
+const withdrawSchema = z
+  ? z.object({
+      playerId: z.string().regex(PLAYER_ID_REGEX, 'Invalid Player ID'),
+      amountRaw: z.string().min(1),
+      bankName: z.string().min(2).max(60),
+      accountNumber: z.string().regex(/^\d{5,20}$/, 'Invalid account number'),
+      accountHolder: z.string().min(3).max(100)
+    })
+  : {
+      safeParse(input) {
+        if (!input || typeof input !== 'object') return { success: false };
+        const { playerId, amountRaw, bankName, accountNumber, accountHolder } = input;
+        const ok =
+          typeof playerId === 'string' &&
+          PLAYER_ID_REGEX.test(playerId) &&
+          typeof amountRaw === 'string' &&
+          amountRaw.length >= 1 &&
+          typeof bankName === 'string' &&
+          bankName.length >= 2 &&
+          bankName.length <= 60 &&
+          typeof accountNumber === 'string' &&
+          /^\d{5,20}$/.test(accountNumber) &&
+          typeof accountHolder === 'string' &&
+          accountHolder.length >= 3 &&
+          accountHolder.length <= 100;
+        return ok ? { success: true, data: input } : { success: false };
+      }
+    };
 
 /**
  * Try to extract bank details from a free-form withdrawal text block.

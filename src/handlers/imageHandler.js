@@ -5,17 +5,13 @@ const db = require('../db');
 const logger = require('../utils/logger');
 const templates = require('../templates');
 
+const { userModule, depositModule } = require('../modules');
 const aiService = require('../services/aiService');
 const adminService = require('../services/adminService');
-const depositService = require('../services/depositService');
 const bankService = require('../services/bankService');
-const userService = require('../services/userService');
-
-const { sha256Buffer, normalizeAmount, isValidPlayerId } = require('../utils/helpers');
 
 const MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024;
 
-// ── Admin ට image + details forward කරන්න ──
 async function notifyAdminsWithImage(sock, deposit, imageBuffer) {
   const text = templates.adminNewDeposit(deposit);
   const adminIds = config.ADMIN_IDS || [];
@@ -43,7 +39,7 @@ async function handleImageMessage(sock, msg, jid) {
     }
 
     const state = db.getState(jid);
-    const lang = userService.getLanguage(jid);
+    const lang = userModule.getLanguage(jid);
 
     // ── Withdrawal flow එකේදී image එකක් (approval screenshot) ──
     if (state?.step === 'AWAITING_WITHDRAW') {
@@ -82,20 +78,18 @@ async function handleImageMessage(sock, msg, jid) {
       return;
     }
 
-    // ── AWAITING_ID: image එකක් ආවොත් Player ID ඉල්ලන්න ──
     if (state?.step === 'AWAITING_ID') {
       await sock.sendMessage(jid, { text: templates.awaitingPlayerId(state.depositId, lang) });
       return;
     }
 
-    // ── SELECT_BANK: image එකක් ආවොත් bank menu එක නැවත ──
     if (state?.step === 'SELECT_BANK') {
       const banks = bankService.getActiveBanks();
       await sock.sendMessage(jid, { text: templates.depositMenu(banks, lang) });
       return;
     }
 
-    // ── Image download — enforce size limit *during* streaming ──
+    // ── Image download — enforce size limit during streaming ──
     let buffer;
     try {
       const stream = await downloadContentFromMessage(imageMessage, 'image');
@@ -125,7 +119,6 @@ async function handleImageMessage(sock, msg, jid) {
       return;
     }
 
-    // ── Image quality pre-validation ──
     const quality = aiService.checkImageQuality(buffer);
     if (!quality.ok) {
       logger.info({ jid, reason: quality.reason, size: buffer.length }, 'Image quality check failed');
@@ -136,122 +129,63 @@ async function handleImageMessage(sock, msg, jid) {
       return;
     }
 
-    // ── Caption එකේ Player ID ──
-    const caption = (imageMessage.caption || '').trim();
-    const captionIdMatch = caption.match(/\b(\d{5,12})\b/);
-    const captionPlayerId = captionIdMatch ? captionIdMatch[1] : null;
-
-    const imageHash = sha256Buffer(buffer);
-
-    // ── Exact image hash duplicate check ──
-    const existing = depositService.findByImageHash(imageHash);
+    // ── Fast pre-OCR duplicate check ──
+    const { imageHash, existing } = depositModule.checkImageDuplicate(buffer);
     if (existing) {
       await sock.sendMessage(jid, { text: templates.duplicateSlip(existing.id, lang) });
       return;
     }
 
-    // ── Immediate acknowledgement ──
     await sock.sendMessage(jid, { text: templates.slipReceivedAnalyzing(lang) });
 
-    // ── AI analyze ──
+    // ── OCR + Deep Deposit Module ingestion ──
     const aiData = await aiService.analyzeSlipImage(buffer.toString('base64'));
+    const result = depositModule.processSlipSubmission({
+      jid,
+      imageHash,
+      caption: imageMessage.caption || '',
+      aiData,
+      selectedBankName: state?.selectedBankName || null
+    });
 
-    const amount = normalizeAmount(aiData.amount);
-    const amountText = aiData.amount || 'Unidentified';
-    const selectedBankName = state?.selectedBankName || null;
-    const bankName =
-      aiData.bank_name && aiData.bank_name !== 'null'
-        ? aiData.bank_name
-        : selectedBankName || 'Unidentified';
-    const reference = aiData.reference || null;
-
-    // ── 24-hour reference duplicate check ──
-    if (reference) {
-      const refDup24h = depositService.findByReferenceIn24h(reference);
-      if (refDup24h && refDup24h.image_hash !== imageHash) {
-        const dupMsg = lang === 'en'
-          ? `⚠️ This transaction reference (*${reference}*) was already submitted within the last 24 hours (Ref #${refDup24h.id}).\n\nIf you believe this is an error, please contact admin directly (send "7").`
-          : `⚠️ මෙම ගනුදෙනු reference (*${reference}*) පසුගිය පැය 24 තුළ දැනටමත් ඉදිරිපත් කර ඇත (Ref #${refDup24h.id}).\n\nමෙය වැරදීමක් යැයි ඔබ සිතන්නේ නම්, admin සම්බන්ධ කරගන්න ("7" send කරන්න).`;
+    if (!result.ok) {
+      if (result.reason === 'duplicate_image') {
+        await sock.sendMessage(jid, { text: templates.duplicateSlip(result.existing.id, result.lang) });
+        return;
+      }
+      if (result.reason === 'duplicate_ref_24h') {
+        const dupMsg = result.lang === 'en'
+          ? `⚠️ This transaction reference (*${result.reference}*) was already submitted within the last 24 hours (Ref #${result.existing.id}).\n\nIf you believe this is an error, please contact admin directly (send "7").`
+          : `⚠️ මෙම ගනුදෙනු reference (*${result.reference}*) පසුගිය පැය 24 තුළ දැනටමත් ඉදිරිපත් කර ඇත (Ref #${result.existing.id}).\n\nමෙය වැරදීමක් යැයි ඔබ සිතන්නේ නම්, admin සම්බන්ධ කරගන්න ("7" send කරන්න).`;
         await sock.sendMessage(jid, { text: dupMsg });
         return;
       }
-    }
-
-    // ── Cross-user reference duplicate check ──
-    const crossUserDup = depositService.findByReference(reference, jid);
-    const hasCrossUserDup = !!(reference && crossUserDup);
-
-    // ── Status තීරණය ──
-    const aiFound = !!(
-      amount ||
-      reference ||
-      (aiData.bank_name && aiData.bank_name !== 'null') ||
-      aiData.is_payment_related
-    );
-
-    let status;
-    if (hasCrossUserDup) {
-      status = 'MANUAL_REVIEW';
-    } else if (aiFound && amount && amount >= config.MIN_DEPOSIT_LKR && amount <= config.MAX_DEPOSIT_LKR) {
-      status = 'AI_REVIEW';
-    } else {
-      status = 'MANUAL_REVIEW';
-    }
-
-    // ── Record හදන්න ──
-    const depositId = depositService.createDeposit({
-      userJid: jid,
-      bankName,
-      amount,
-      amountText,
-      detectedDateTime: aiData.date_time || null,
-      reference,
-      sender: aiData.sender || null,
-      receiver: aiData.receiver || null,
-      imageHash,
-      aiResult: aiData,
-      status
-    });
-
-    const deposit = depositService.getDeposit(depositId);
-
-    // ── Cross-user duplicate → alert admin ──
-    if (hasCrossUserDup) {
-      const freshDeposit = depositService.getDeposit(depositId);
-      await adminService.notifyAdmins(
-        sock,
-        templates.crossUserDuplicateAlert(crossUserDup, freshDeposit)
-      );
-    }
-
-    // ── Caption ID තියෙනවා නම් → confirm + admin ට image+details ──
-    if (captionPlayerId && isValidPlayerId(captionPlayerId)) {
-      depositService.setPlayerId(depositId, captionPlayerId);
-      const finalDeposit = depositService.getDeposit(depositId);
-      db.deleteState(jid);
-      await notifyAdminsWithImage(sock, finalDeposit, buffer);
-      await sock.sendMessage(jid, { text: templates.depositReceived(finalDeposit, lang) });
       return;
     }
 
-    // ── Caption ID නෑ → admin image+details, user ගෙන් Player ID ──
-    await notifyAdminsWithImage(sock, deposit, buffer);
+    if (result.hasCrossUserDup) {
+      await adminService.notifyAdmins(
+        sock,
+        templates.crossUserDuplicateAlert(result.crossUserDup, result.deposit)
+      );
+    }
 
-    db.setState(jid, {
-      step: 'AWAITING_ID',
-      depositId,
-      expires: Date.now() + config.AWAITING_ID_TIMEOUT_MS
-    });
+    await notifyAdminsWithImage(sock, result.deposit, buffer);
 
-    if (!aiFound) {
-      const manualMsg = lang === 'en'
-        ? `✅ Receipt photo received and saved (Ref #${deposit.id}).\n\nOur AI could not read this image automatically — our team will review it manually. The slip has already been sent to admin.\n\n📌 Please enter your *1xBet Player ID* (5–12 digits):\n💬 Send "cancel" to exit.`
-        : `✅ Receipt photo received and saved (Ref #${deposit.id}).\n\nඅපගේ AI එකට මෙම ඡායාරූපය ස්වයංක්‍රීයව කියවීමට නොහැකි විය, එබැවින් අපගේ කණ්ඩායම එය manually පරීක්ෂා කරනු ඇත. Slip එක දැනටමත් admin වෙත යවා ඇත.\n\n📌 දැන් ඔබගේ *1xBet Player ID* (5-12 digit) enter කරන්න:\n💬 Send "cancel" to exit.`;
+    if (!result.needsPlayerId) {
+      await sock.sendMessage(jid, { text: templates.depositReceived(result.deposit, result.lang) });
+      return;
+    }
+
+    if (!result.aiFound) {
+      const manualMsg = result.lang === 'en'
+        ? `✅ Receipt photo received and saved (Ref #${result.deposit.id}).\n\nOur AI could not read this image automatically — our team will review it manually. The slip has already been sent to admin.\n\n📌 Please enter your *1xBet Player ID* (5–12 digits):\n💬 Send "cancel" to exit.`
+        : `✅ Receipt photo received and saved (Ref #${result.deposit.id}).\n\nඅපගේ AI එකට මෙම ඡායාරූපය ස්වයංක්‍රීයව කියවීමට නොහැකි විය, එබැවින් අපගේ කණ්ඩායම එය manually පරීක්ෂා කරනු ඇත. Slip එක දැනටමත් admin වෙත යවා ඇත.\n\n📌 දැන් ඔබගේ *1xBet Player ID* (5-12 digit) enter කරන්න:\n💬 Send "cancel" to exit.`;
       await sock.sendMessage(jid, { text: manualMsg });
       return;
     }
 
-    await sock.sendMessage(jid, { text: templates.askPlayerId(deposit, lang) });
+    await sock.sendMessage(jid, { text: templates.askPlayerId(result.deposit, result.lang) });
   } catch (err) {
     logger.error({ err: err.message, stack: err.stack }, 'imageHandler unexpected error');
     await sock

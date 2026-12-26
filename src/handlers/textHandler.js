@@ -3,18 +3,11 @@ const db = require('../db');
 const templates = require('../templates');
 const logger = require('../utils/logger');
 
-const userService = require('../services/userService');
+const { userModule, depositModule, withdrawalModule } = require('../modules');
 const bankService = require('../services/bankService');
-const depositService = require('../services/depositService');
-const withdrawService = require('../services/withdrawService');
 const adminService = require('../services/adminService');
-
-const { isValidPlayerId, extractBankFromText } = require('../utils/helpers');
 const { chatWithAI, detectFrustration } = require('../services/aiService');
-
-const privacyHandler = require('./privacyHandler');
 const adminHandler = require('./adminHandler');
-const withdrawHandler = require('./withdrawHandler');
 
 async function handleTextMessage(sock, msg, jid, text) {
   try {
@@ -24,7 +17,7 @@ async function handleTextMessage(sock, msg, jid, text) {
     if (lowerText === 'cancel') {
       db.deleteState(jid);
       db.clearChatHistory(jid);
-      const lang = userService.getLanguage(jid);
+      const lang = userModule.getLanguage(jid);
       await sock.sendMessage(jid, { text: templates.cancelled(lang) });
       return;
     }
@@ -33,7 +26,7 @@ async function handleTextMessage(sock, msg, jid, text) {
     if (lowerText === 'menu') {
       db.deleteState(jid);
       db.clearChatHistory(jid);
-      const lang = userService.getLanguage(jid);
+      const lang = userModule.getLanguage(jid);
       await sock.sendMessage(jid, { text: templates.mainMenu(lang) });
       return;
     }
@@ -45,23 +38,23 @@ async function handleTextMessage(sock, msg, jid, text) {
       if (arg === 'sinhala' || arg === 'si' || arg === 'සිංහල') newLang = 'si';
       else if (arg === 'english' || arg === 'en') newLang = 'en';
 
-      userService.ensureUser(jid);
+      userModule.ensureUser(jid);
 
       if (!newLang) {
-        const lang = userService.getLanguage(jid);
+        const lang = userModule.getLanguage(jid);
         await sock.sendMessage(jid, { text: templates.langHelp(lang) });
         return;
       }
 
-      userService.setLanguage(jid, newLang);
+      userModule.setLanguage(jid, newLang);
       await sock.sendMessage(jid, { text: templates.langChanged(newLang) });
       return;
     }
 
     // ── guide command ──
     if (lowerText === 'guide') {
-      userService.ensureUser(jid);
-      const lang = userService.getLanguage(jid);
+      userModule.ensureUser(jid);
+      const lang = userModule.getLanguage(jid);
       db.setState(jid, {
         step: 'GUIDE_TOPIC',
         expires: Date.now() + 5 * 60 * 1000
@@ -72,10 +65,10 @@ async function handleTextMessage(sock, msg, jid, text) {
 
     // ── history command ──
     if (lowerText === 'history') {
-      userService.ensureUser(jid);
-      const lang = userService.getLanguage(jid);
-      const deposits = depositService.getUserDeposits(jid, 10);
-      const withdrawals = withdrawService.getUserWithdrawals(jid, 10);
+      userModule.ensureUser(jid);
+      const lang = userModule.getLanguage(jid);
+      const deposits = depositModule.getUserDeposits(jid, 10);
+      const withdrawals = withdrawalModule.getUserWithdrawals(jid, 10);
       await sock.sendMessage(jid, { text: templates.historyMessage(deposits, withdrawals, lang) });
       return;
     }
@@ -83,33 +76,54 @@ async function handleTextMessage(sock, msg, jid, text) {
     // ── cancel withdrawal <id>: user cancels their own PENDING request ──
     if (lowerText.startsWith('cancel withdrawal ')) {
       const idRaw = lowerText.slice('cancel withdrawal '.length).trim();
-      const id = Number(idRaw);
-      const lang = userService.getLanguage(jid);
-      if (!Number.isNaN(id) && id > 0) {
-        const ok = withdrawService.cancelWithdrawal(id, jid);
-        await sock.sendMessage(jid, {
-          text: ok
-            ? templates.userWithdrawCancelled(id, lang)
-            : templates.userWithdrawCancelFailed(id, lang)
-        });
-      } else {
-        await sock.sendMessage(jid, {
-          text: templates.userWithdrawCancelFailed(idRaw, lang)
-        });
-      }
+      const result = withdrawalModule.cancelByUser(jid, idRaw);
+      await sock.sendMessage(jid, {
+        text: result.ok
+          ? templates.userWithdrawCancelled(result.id, result.lang)
+          : templates.userWithdrawCancelFailed(result.id, result.lang)
+      });
       return;
     }
 
     // ── legacy WITHDRAW command (staff / testing) ──
     if (text.toUpperCase().startsWith('WITHDRAW ')) {
-      await withdrawHandler.handleWithdrawRequest(sock, jid, text);
+      const result = withdrawalModule.submitCliWithdrawal(jid, text);
+      if (!result.ok) {
+        if (result.reason === 'invalid_amount') {
+          await sock.sendMessage(jid, {
+            text: templates.withdrawAmountInvalid(result.minLkr, result.maxLkr)
+          });
+        } else if (result.reason === 'pending_exists') {
+          await sock.sendMessage(jid, {
+            text: templates.withdrawPendingExists(result.existing, result.lang)
+          });
+        } else {
+          await sock.sendMessage(jid, { text: templates.withdrawFormat() });
+        }
+        return;
+      }
+
+      await adminService.notifyAdmins(sock, templates.adminNewWithdrawal(result.withdrawal));
+      await sock.sendMessage(jid, { text: templates.withdrawReceived(result.withdrawal, result.lang) });
       return;
     }
 
     // ── privacy command ──
     if (lowerText.startsWith('.privacy')) {
       const args = text.slice(8).trim().split(/\s+/).filter(Boolean);
-      await privacyHandler.handlePrivacyCommand(sock, msg, args);
+      const result = userModule.handlePrivacyCommand(jid, args);
+
+      if (result.action === 'show_current') {
+        await sock.sendMessage(jid, { text: templates.privacyCurrent(result.pref, result.lang) });
+      } else if (result.action === 'confirm_delete') {
+        await sock.sendMessage(jid, { text: templates.privacyDeleteConfirm(result.lang) });
+      } else if (result.action === 'updated') {
+        await sock.sendMessage(jid, { text: templates.privacyUpdated(result.pref, result.lang) });
+      } else if (result.action === 'invalid_option') {
+        await sock.sendMessage(jid, { text: templates.privacyInvalidOption(result.value, result.lang) });
+      } else {
+        await sock.sendMessage(jid, { text: templates.privacyPolicy(result.lang) });
+      }
       return;
     }
 
@@ -119,30 +133,22 @@ async function handleTextMessage(sock, msg, jid, text) {
       return;
     }
 
-    let state = db.getState(jid);
-
-    // ── Defensive expiration check ──
-    if (state && state.expires && state.expires < Date.now()) {
-      db.deleteState(jid);
-      state = null;
-    }
+    const state = db.getState(jid);
 
     // ── CONFIRM_PRIVACY_DELETE: user must type 'yes' to confirm data deletion ──
     if (state?.step === 'CONFIRM_PRIVACY_DELETE') {
-      const lang = userService.getLanguage(jid);
-      db.deleteState(jid);
-      if (lowerText === 'yes' || lowerText === 'confirm' || lowerText === 'ඔව්') {
-        userService.deleteUser(jid);
-        await sock.sendMessage(jid, { text: templates.privacyDeleted(lang) });
-      } else {
-        await sock.sendMessage(jid, { text: templates.privacyDeleteCancelled(lang) });
-      }
+      const result = userModule.confirmPrivacyDelete(jid, text);
+      await sock.sendMessage(jid, {
+        text: result.action === 'deleted'
+          ? templates.privacyDeleted(result.lang)
+          : templates.privacyDeleteCancelled(result.lang)
+      });
       return;
     }
 
     // ── GUIDE_TOPIC: user picks which guide section to show ──
     if (state?.step === 'GUIDE_TOPIC') {
-      const lang = userService.getLanguage(jid);
+      const lang = userModule.getLanguage(jid);
       const guideMap = {
         '1': templates.guideDeposit,
         '2': templates.guideWithdraw,
@@ -170,31 +176,23 @@ async function handleTextMessage(sock, msg, jid, text) {
 
     // ── AWAITING_ID: slip එකෙන් පසු Player ID ──
     if (state?.step === 'AWAITING_ID') {
-      const lang = userService.getLanguage(jid);
-      if (!isValidPlayerId(text)) {
-        await sock.sendMessage(jid, { text: templates.invalidPlayerId(lang) });
+      const result = depositModule.submitPlayerId(jid, state.depositId, text);
+      if (!result.ok) {
+        const reply = result.reason === 'invalid_player_id'
+          ? templates.invalidPlayerId(result.lang)
+          : templates.genericError(result.lang);
+        await sock.sendMessage(jid, { text: reply });
         return;
       }
 
-      const deposit = depositService.getDeposit(state.depositId);
-      if (!deposit) {
-        db.deleteState(jid);
-        await sock.sendMessage(jid, { text: templates.genericError(lang) });
-        return;
-      }
-
-      depositService.setPlayerId(deposit.id, text);
-      const updated = depositService.getDeposit(deposit.id);
-      db.deleteState(jid);
-
-      await adminService.notifyAdmins(sock, templates.adminNewDeposit(updated));
-      await sock.sendMessage(jid, { text: templates.depositReceived(updated, lang) });
+      await adminService.notifyAdmins(sock, templates.adminNewDeposit(result.deposit));
+      await sock.sendMessage(jid, { text: templates.depositReceived(result.deposit, result.lang) });
       return;
     }
 
     // ── SELECT_BANK: bank අංකය (deposit menu) ──
     if (state?.step === 'SELECT_BANK') {
-      const lang = userService.getLanguage(jid);
+      const lang = userModule.getLanguage(jid);
       const sortKey = Number(text);
       const bank = Number.isNaN(sortKey) ? null : bankService.getBankBySort(sortKey);
 
@@ -217,49 +215,40 @@ async function handleTextMessage(sock, msg, jid, text) {
 
     // ── AWAITING_SLIP: text එකක් ආවොත් slip ඉල්ලන්න ──
     if (state?.step === 'AWAITING_SLIP') {
-      const lang = userService.getLanguage(jid);
+      const lang = userModule.getLanguage(jid);
       await sock.sendMessage(jid, { text: templates.awaitingSlip(lang) });
       return;
     }
 
-    // ── AWAITING_WITHDRAW: customer එවන withdrawal විස්තර admin ට forward ──
+    // ── AWAITING_WITHDRAW: customer withdrawal saved to DB + forwarded to admin ──
     if (state?.step === 'AWAITING_WITHDRAW') {
-      const lang = userService.getLanguage(jid);
-      try {
-        const details = text;
-        const idMatch = details.match(/\b(\d{5,12})\b/);
-        const label = idMatch ? ` (Player ID: ${idMatch[1]})` : '';
-
-        const adminText =
-          `💸 *New Withdrawal Request*${label}\n` +
-          `👤 From: ${jid}\n` +
-          `────────────────────\n` +
-          details;
-
-        await adminService.notifyAdmins(sock, adminText);
-
-        const bankDetails = extractBankFromText(details);
-        if (bankDetails) {
-          userService.saveBank(jid, bankDetails);
-        }
-
-        db.deleteState(jid);
-        await sock.sendMessage(jid, { text: templates.withdrawDetailsReceived(lang) });
-      } catch (err) {
-        logger.error({ err: err.message }, 'AWAITING_WITHDRAW handler error');
-        db.deleteState(jid);
-        await sock.sendMessage(jid, { text: templates.genericError(lang) }).catch(() => {});
+      const result = withdrawalModule.submitInteractiveWithdrawal(jid, text);
+      if (!result.ok && result.reason === 'pending_exists') {
+        await sock.sendMessage(jid, {
+          text: templates.withdrawPendingExists(result.existing, result.lang)
+        });
+        return;
       }
+
+      const label = result.playerId ? ` (Player ID: ${result.playerId})` : '';
+      const adminText =
+        `💸 *New Withdrawal Request #${result.withdrawal.id}*${label}\n` +
+        `👤 From: ${jid}\n` +
+        `────────────────────\n` +
+        result.rawText;
+
+      await adminService.notifyAdmins(sock, adminText);
+      await sock.sendMessage(jid, { text: templates.withdrawDetailsReceived(result.lang) });
       return;
     }
 
     // ── Ensure user exists in DB ──
-    userService.ensureUser(jid);
-    const lang = userService.getLanguage(jid);
+    userModule.ensureUser(jid);
+    const lang = userModule.getLanguage(jid);
 
     // ── Send welcome if first time or 24h have passed ──
-    if (userService.shouldSendWelcome(jid)) {
-      userService.recordWelcomeSent(jid);
+    if (userModule.shouldSendWelcome(jid)) {
+      userModule.recordWelcomeSent(jid);
       await sock.sendMessage(jid, { text: templates.welcome(lang) });
       return;
     }
@@ -278,7 +267,7 @@ async function handleTextMessage(sock, msg, jid, text) {
       }
 
       case '2': {
-        const pendingW = withdrawService.getPendingWithdrawalForUser(jid);
+        const pendingW = withdrawalModule.getPendingWithdrawalForUser(jid);
         if (pendingW) {
           await sock.sendMessage(jid, { text: templates.withdrawPendingExists(pendingW, lang) });
           return;
@@ -287,7 +276,7 @@ async function handleTextMessage(sock, msg, jid, text) {
           step: 'AWAITING_WITHDRAW',
           expires: Date.now() + config.AWAITING_SLIP_TIMEOUT_MS
         });
-        const savedBank = userService.getSavedBank(jid);
+        const savedBank = userModule.getSavedBank(jid);
         const withdrawText = savedBank
           ? templates.withdrawMenuWithSavedBank(savedBank, lang)
           : templates.withdrawMenu(lang);
@@ -312,7 +301,6 @@ async function handleTextMessage(sock, msg, jid, text) {
         return;
 
       case '7': {
-        // Customer Support Request / Admin Contact
         const supportMsg = lang === 'en'
           ? `👨‍💻 *Customer Support*\n\nOur team has been notified. An agent will connect with you shortly.\n\nType "menu" to return to the main menu.`
           : `👨‍💻 *පරිශීලක සහාය (Support)*\n\nඅපගේ කණ්ඩායම දැනුවත් කරන ලදී. නියෝජිතයෙකු හැකි ඉක්මනින් ඔබ හා සම්බන්ධ වනු ඇත.\n\nනැවත මුල් මෙනුවට යාමට "menu" ලෙස එවන්න.`;
@@ -328,7 +316,6 @@ async function handleTextMessage(sock, msg, jid, text) {
       }
 
       default: {
-        // ── Frustration / sentiment check before calling AI ──
         if (detectFrustration(text)) {
           const calmMsg = lang === 'en'
             ? `I completely understand your frustration and I'm sorry for the inconvenience 🙏 Our team is looking into this. Please send "7" to reach an admin directly — they can resolve this for you right away.`
@@ -345,7 +332,6 @@ async function handleTextMessage(sock, msg, jid, text) {
           return;
         }
 
-        // ── Pass to AI with conversation history, active banks, and state context ──
         const history = db.getChatHistory(jid, 6);
         const currentState = db.getState(jid);
         const activeBanks = bankService.getActiveBanks();

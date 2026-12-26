@@ -2,7 +2,8 @@ const logger = require('../utils/logger');
 const templates = require('../templates');
 
 const { isRateLimited } = require('../middleware/rateLimiter');
-const { getLanguage } = require('../services/userService');
+const { userModule } = require('../modules');
+const { getLanguage } = userModule;
 const textHandler = require('../handlers/textHandler');
 const imageHandler = require('../handlers/imageHandler');
 

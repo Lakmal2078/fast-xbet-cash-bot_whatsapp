@@ -1,11 +1,9 @@
 const logger = require('../utils/logger');
 const templates = require('../templates');
 
+const { depositModule, withdrawalModule } = require('../modules');
 const adminService = require('../services/adminService');
-const depositService = require('../services/depositService');
-const withdrawService = require('../services/withdrawService');
 const bankService = require('../services/bankService');
-const userService = require('../services/userService');
 
 const BROADCAST_DELAY_MS = 300; // avoid WhatsApp rate-limiting
 
@@ -32,7 +30,7 @@ async function handleAdminCommand(sock, msg, jid, text) {
     }
 
     if (command === 'deposits') {
-      const deposits = depositService.getPendingDeposits(10);
+      const deposits = depositModule.getPendingDeposits(10);
 
       await sock.sendMessage(jid, {
         text: templates.adminDepositList(deposits)
@@ -41,7 +39,7 @@ async function handleAdminCommand(sock, msg, jid, text) {
     }
 
     if (command === 'withdrawals') {
-      const withdrawals = withdrawService.getPendingWithdrawals(10);
+      const withdrawals = withdrawalModule.getPendingWithdrawals(10);
 
       await sock.sendMessage(jid, {
         text: templates.adminWithdrawalList(withdrawals)
@@ -59,23 +57,18 @@ async function handleAdminCommand(sock, msg, jid, text) {
     }
 
     if (command === 'deposit' && subCommand === 'delete' && idRaw) {
-      const id = Number(idRaw);
-      if (Number.isNaN(id) || id <= 0) {
-        await sock.sendMessage(jid, { text: '⚠️ Invalid Deposit ID.' });
+      const result = depositModule.softDeleteByAdmin(idRaw);
+      if (!result.ok) {
+        const msgText = result.reason === 'invalid_id'
+          ? '⚠️ Invalid Deposit ID.'
+          : templates.notFound('Deposit');
+        await sock.sendMessage(jid, { text: msgText });
         return;
       }
 
-      const deposit = depositService.getDeposit(id);
-      if (!deposit) {
-        await sock.sendMessage(jid, { text: templates.notFound('Deposit') });
-        return;
-      }
-
-      depositService.softDeleteDeposit(id);
-      adminService.logAction(jid, 'deposit_delete', String(id), deposit.player_id || '');
-
+      adminService.logAction(jid, 'deposit_delete', String(result.deposit.id), result.deposit.player_id || '');
       await sock.sendMessage(jid, {
-        text: `🗑️ Deposit #${id} soft-deleted (hidden from lists; record preserved for audit).`
+        text: `🗑️ Deposit #${result.deposit.id} soft-deleted (hidden from lists; record preserved for audit).`
       });
       return;
     }
@@ -85,41 +78,39 @@ async function handleAdminCommand(sock, msg, jid, text) {
       (subCommand === 'approve' || subCommand === 'reject') &&
       idRaw
     ) {
-      const id = Number(idRaw);
-      if (Number.isNaN(id) || id <= 0) {
-        await sock.sendMessage(jid, { text: '⚠️ Invalid Deposit ID.' });
-        return;
-      }
-
-      const deposit = depositService.getDeposit(id);
-      if (!deposit) {
-        await sock.sendMessage(jid, {
-          text: templates.notFound('Deposit')
-        });
-        return;
-      }
-
-      const status = subCommand === 'approve' ? 'APPROVED' : 'REJECTED';
-      // Everything after the ID is treated as the rejection reason
       const reason = args.slice(3).join(' ').trim() || null;
+      const result = depositModule.reviewByAdmin(idRaw, subCommand, reason);
 
-      depositService.setStatus(id, status, reason);
+      if (!result.ok) {
+        if (result.reason === 'invalid_id') {
+          await sock.sendMessage(jid, { text: '⚠️ Invalid Deposit ID.' });
+        } else if (result.reason === 'not_found') {
+          await sock.sendMessage(jid, { text: templates.notFound('Deposit') });
+        } else if (result.reason === 'deleted') {
+          await sock.sendMessage(jid, { text: `⚠️ Deposit #${idRaw} is deleted and cannot be updated.` });
+        } else if (result.reason === 'invalid_state') {
+          await sock.sendMessage(jid, {
+            text: `⚠️ Deposit #${idRaw} is already ${result.currentStatus} and cannot be updated.`
+          });
+        }
+        return;
+      }
+
       adminService.logAction(
         jid,
         `deposit_${subCommand}`,
-        String(id),
-        reason ? `${deposit.player_id || ''} | reason: ${reason}` : deposit.player_id || ''
+        String(result.deposit.id),
+        result.reason ? `${result.deposit.player_id || ''} | reason: ${result.reason}` : result.deposit.player_id || ''
       );
 
-      const depositUserLang = userService.getLanguage(deposit.user_jid);
       await sock
-        .sendMessage(deposit.user_jid, {
-          text: templates.userDepositStatus(deposit, status, reason, depositUserLang)
+        .sendMessage(result.deposit.user_jid, {
+          text: templates.userDepositStatus(result.deposit, result.status, result.reason, result.userLang)
         })
-        .catch((e) => logger.warn({ err: e.message, userJid: deposit.user_jid }, 'User deposit notification failed'));
+        .catch((e) => logger.warn({ err: e.message, userJid: result.deposit.user_jid }, 'User deposit notification failed'));
 
       await sock.sendMessage(jid, {
-        text: templates.statusUpdated('Deposit', id, status, reason)
+        text: templates.statusUpdated('Deposit', result.deposit.id, result.status, result.reason)
       });
       return;
     }
@@ -129,58 +120,37 @@ async function handleAdminCommand(sock, msg, jid, text) {
       (subCommand === 'approve' || subCommand === 'reject') &&
       idRaw
     ) {
-      const id = Number(idRaw);
-      if (Number.isNaN(id) || id <= 0) {
-        await sock.sendMessage(jid, { text: '⚠️ Invalid Withdrawal ID.' });
-        return;
-      }
-
-      const withdrawal = withdrawService.getWithdrawal(id);
-      if (!withdrawal) {
-        await sock.sendMessage(jid, {
-          text: templates.notFound('Withdrawal')
-        });
-        return;
-      }
-
-      // Everything after the ID is treated as reason (reject) or payout reference (approve)
       const extra = args.slice(3).join(' ').trim() || null;
+      const result = withdrawalModule.reviewByAdmin(idRaw, subCommand, extra, jid);
 
-      if (subCommand === 'reject') {
-        if (typeof withdrawService.setRejectionReason === 'function') {
-          withdrawService.setRejectionReason(id, extra);
+      if (!result.ok) {
+        if (result.reason === 'invalid_id') {
+          await sock.sendMessage(jid, { text: '⚠️ Invalid Withdrawal ID.' });
+        } else if (result.reason === 'not_found') {
+          await sock.sendMessage(jid, { text: templates.notFound('Withdrawal') });
+        } else if (result.reason === 'invalid_state') {
+          await sock.sendMessage(jid, {
+            text: `⚠️ Withdrawal #${idRaw} is already ${result.currentStatus} and cannot be updated.`
+          });
         }
-        withdrawService.setStatus(id, 'REJECTED', extra);
-      } else {
-        // approve: optionally record the payout bank reference
-        if (extra && typeof withdrawService.updatePayoutDetails === 'function') {
-          withdrawService.updatePayoutDetails(id, extra, jid);
-        } else {
-          withdrawService.setStatus(id, 'APPROVED');
-        }
+        return;
       }
-
-      const status = subCommand === 'approve'
-        ? (extra ? 'COMPLETED' : 'APPROVED')
-        : 'REJECTED';
 
       adminService.logAction(
         jid,
         `withdraw_${subCommand}`,
-        String(id),
-        extra ? `${withdrawal.player_id} | ${extra}` : withdrawal.player_id
+        String(result.withdrawal.id),
+        result.extra ? `${result.withdrawal.player_id} | ${result.extra}` : result.withdrawal.player_id
       );
 
-      const updatedWithdrawal = withdrawService.getWithdrawal(id) || withdrawal;
-      const withdrawUserLang = userService.getLanguage(withdrawal.user_jid);
       await sock
-        .sendMessage(withdrawal.user_jid, {
-          text: templates.userWithdrawStatus(updatedWithdrawal, status, extra, withdrawUserLang)
+        .sendMessage(result.withdrawal.user_jid, {
+          text: templates.userWithdrawStatus(result.withdrawal, result.status, result.extra, result.userLang)
         })
-        .catch((e) => logger.warn({ err: e.message, userJid: withdrawal.user_jid }, 'User withdraw status send failed'));
+        .catch((e) => logger.warn({ err: e.message, userJid: result.withdrawal.user_jid }, 'User withdraw status send failed'));
 
       await sock.sendMessage(jid, {
-        text: templates.statusUpdated('Withdrawal', id, status, extra)
+        text: templates.statusUpdated('Withdrawal', result.withdrawal.id, result.status, result.extra)
       });
       return;
     }
@@ -206,7 +176,6 @@ async function handleAdminCommand(sock, msg, jid, text) {
           failed++;
           logger.warn({ err: e.message, userJid }, 'broadcast send failed');
         }
-        // Small delay per message to avoid WhatsApp rate-limiting
         await new Promise((r) => setTimeout(r, BROADCAST_DELAY_MS));
       }
 
