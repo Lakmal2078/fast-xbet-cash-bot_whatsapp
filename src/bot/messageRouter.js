@@ -48,17 +48,31 @@ function extractText(message) {
  * Returns true for JID types the bot should never respond to:
  *   @g.us        — group chats
  *   @broadcast   — WhatsApp broadcast lists / status
- *   @lid         — phone-number-masked contacts
  *   @newsletter  — WhatsApp channel posts
+ *
+ * Note: Baileys v7 delivers many 1-on-1 DMs with `@lid` remoteJids (with the
+ * phone JID in `remoteJidAlt`). Do NOT ignore `@lid` or DMs are silently dropped.
  */
 function shouldIgnoreJid(jid) {
   if (!jid) return true;
   return (
     jid.endsWith('@g.us') ||
     jid.endsWith('@broadcast') ||
-    jid.endsWith('@lid') ||
     jid.endsWith('@newsletter')
   );
+}
+
+/**
+ * Resolve the canonical 1-on-1 JID for a message key.
+ * In Baileys v7, `@lid` DMs often include `remoteJidAlt` (`<phone>@s.whatsapp.net`);
+ * preferring it keeps admin ID matching and DB user records keyed by phone number.
+ */
+function resolveJid(key) {
+  const raw = key?.remoteJid || '';
+  if (raw.endsWith('@lid') && key?.remoteJidAlt?.endsWith('@s.whatsapp.net')) {
+    return key.remoteJidAlt;
+  }
+  return raw;
 }
 
 function registerMessageHandler(sock) {
@@ -69,8 +83,10 @@ function registerMessageHandler(sock) {
       try {
         if (!msg.message || msg.key.fromMe) continue;
 
-        const jid = msg.key.remoteJid;
+        const jid = resolveJid(msg.key);
         if (shouldIgnoreJid(jid)) continue;
+
+        logger.info({ jid, rawJid: msg.key.remoteJid }, 'Incoming message');
 
         // ── Rate limiting ───────────────────────────────────────────────────
         const limited = isRateLimited(jid);
@@ -119,10 +135,11 @@ function registerMessageHandler(sock) {
           'Message processing failed'
         );
 
-        if (msg.key?.remoteJid) {
-          const lang = getLanguage(msg.key.remoteJid);
+        const fallbackJid = resolveJid(msg.key);
+        if (fallbackJid && !shouldIgnoreJid(fallbackJid)) {
+          const lang = getLanguage(fallbackJid);
           await sock
-            .sendMessage(msg.key.remoteJid, { text: templates.genericError(lang) })
+            .sendMessage(fallbackJid, { text: templates.genericError(lang) })
             .catch(() => {});
         }
       }
