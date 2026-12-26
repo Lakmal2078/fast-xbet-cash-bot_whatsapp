@@ -15,34 +15,25 @@ const { registerMessageHandler } = require('./messageRouter');
 // Known-stable Baileys version used when the network fetch fails.
 // Update this when upgrading the @whiskeysockets/baileys package.
 const FALLBACK_WA_VERSION = [2, 3000, 1023291690];
+const MAX_RETRIES = 10;
 
-// ── Graceful shutdown ─────────────────────────────────────────────────────────
-// Keep a reference to the active socket so signal handlers can close it cleanly.
 let _activeSock = null;
+let _reconnectTimer = null;
+let _currentRetryCount = 0;
+let _stopping = false;
 
-async function _shutdown(signal) {
-  logger.info({ signal }, 'Shutdown signal received — closing WhatsApp connection');
+function _cleanupSocket(sock) {
+  if (!sock) return;
   try {
-    if (_activeSock) {
-      _activeSock.ev.removeAllListeners();
-      await _activeSock.logout().catch(() => _activeSock.ws?.close());
-    }
-  } catch (err) {
-    logger.warn({ err: err.message }, 'Error during graceful shutdown');
-  } finally {
-    process.exit(0);
+    sock.ev.removeAllListeners();
+  } catch {
+    // Ignore listener cleanup errors
   }
 }
 
-// Signal handling is done in src/index.js.
-// Do NOT register SIGINT/SIGTERM here — that would create duplicate handlers
-// that both call process.exit(), racing with DB cleanup in the entry point.
-
-// ─────────────────────────────────────────────────────────────────────────────
-
-async function startBot(retryCount = 0) {
-  const MAX_RETRIES = 10;
-  const backoffMs = Math.min(1000 * 2 ** retryCount, 30000);
+async function startBot() {
+  _stopping = false;
+  const backoffMs = Math.min(1000 * 2 ** _currentRetryCount, 30000);
 
   try {
     fs.mkdirSync(config.SESSION_DIR, { recursive: true });
@@ -65,6 +56,8 @@ async function startBot(retryCount = 0) {
         'Could not fetch WA version — using fallback'
       );
     }
+
+    _cleanupSocket(_activeSock);
 
     const sock = makeWASocket({
       auth: state,
@@ -89,16 +82,11 @@ async function startBot(retryCount = 0) {
     let pairingRequested = false;
 
     sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
-      // QR code (backup method — වෙන device එකක් තියෙනවා නම්)
       if (qr) {
         console.log('\n📱 QR Code (වෙන device එකකින් scan කරන්න පුළුවන්):\n');
         qrcode.generate(qr, { small: true });
       }
 
-      // ═══ PAIRING CODE trigger ═══
-      // Pairing code is only applicable when a QR would normally be shown
-      // (i.e. no existing session). Do NOT request it on 'connection === open'
-      // because at that point the socket is already authenticated.
       if (
         !pairingRequested &&
         !state.creds?.registered &&
@@ -131,6 +119,8 @@ async function startBot(retryCount = 0) {
       }
 
       if (connection === 'close') {
+        if (_stopping) return;
+
         const statusCode = lastDisconnect?.error?.output?.statusCode;
 
         if (statusCode === DisconnectReason.loggedOut) {
@@ -138,16 +128,25 @@ async function startBot(retryCount = 0) {
           return;
         }
 
-        if (retryCount >= MAX_RETRIES) {
+        if (_currentRetryCount >= MAX_RETRIES) {
           logger.error('Max reconnection attempts reached.');
           process.exit(1);
         }
 
-        logger.warn(`Reconnecting... attempt ${retryCount + 1}/${MAX_RETRIES}`);
-        setTimeout(() => startBot(retryCount + 1), backoffMs);
+        _currentRetryCount += 1;
+        const nextDelayMs = Math.min(1000 * 2 ** (_currentRetryCount - 1), 30000);
+        logger.warn(`Reconnecting... attempt ${_currentRetryCount}/${MAX_RETRIES}`);
+
+        _cleanupSocket(sock);
+        if (_reconnectTimer) clearTimeout(_reconnectTimer);
+        _reconnectTimer = setTimeout(() => {
+          _reconnectTimer = null;
+          startBot();
+        }, nextDelayMs);
       }
 
       if (connection === 'open') {
+        _currentRetryCount = 0;
         logger.info('✅ WhatsApp bot connected successfully');
       }
     });
@@ -156,23 +155,43 @@ async function startBot(retryCount = 0) {
   } catch (error) {
     logger.error({ err: error.message }, 'Bot startup error');
 
-    if (retryCount < MAX_RETRIES) {
-      setTimeout(() => startBot(retryCount + 1), backoffMs);
-    } else {
+    if (!_stopping && _currentRetryCount < MAX_RETRIES) {
+      _currentRetryCount += 1;
+      if (_reconnectTimer) clearTimeout(_reconnectTimer);
+      _reconnectTimer = setTimeout(() => {
+        _reconnectTimer = null;
+        startBot();
+      }, backoffMs);
+    } else if (!_stopping) {
       process.exit(1);
     }
   }
 }
 
 /**
- * Gracefully close the active WhatsApp socket.
- * Called by the entry-point shutdown handler before closing the database.
+ * Gracefully close the active WhatsApp socket WITHOUT logging out,
+ * preserving the linked session in SESSION_DIR across restarts.
  */
 async function stopBot() {
+  _stopping = true;
+  if (_reconnectTimer) {
+    clearTimeout(_reconnectTimer);
+    _reconnectTimer = null;
+  }
+
   if (_activeSock) {
-    _activeSock.ev.removeAllListeners();
-    await _activeSock.logout().catch(() => _activeSock.ws?.close());
+    const sock = _activeSock;
     _activeSock = null;
+    _cleanupSocket(sock);
+    try {
+      if (typeof sock.end === 'function') {
+        sock.end(undefined);
+      } else {
+        sock.ws?.close();
+      }
+    } catch {
+      sock.ws?.close();
+    }
   }
 }
 

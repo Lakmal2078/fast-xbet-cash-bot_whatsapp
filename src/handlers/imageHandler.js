@@ -6,33 +6,55 @@ const logger = require('../utils/logger');
 const templates = require('../templates');
 
 const { userModule, depositModule } = require('../modules');
+const { unwrapMessage } = require('../bot/messageUtils');
 const aiService = require('../services/aiService');
 const adminService = require('../services/adminService');
 const bankService = require('../services/bankService');
 
 const MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024;
 
-async function notifyAdminsWithImage(sock, deposit, imageBuffer) {
-  const text = templates.adminNewDeposit(deposit);
+async function sendImageToAdmins(sock, imageBuffer, caption) {
   const adminIds = config.ADMIN_IDS || [];
 
   for (const adminId of adminIds) {
     const ajid = `${adminId}@s.whatsapp.net`;
     try {
       if (imageBuffer && imageBuffer.length) {
-        await sock.sendMessage(ajid, { image: imageBuffer, caption: text });
+        await sock.sendMessage(ajid, { image: imageBuffer, caption });
       } else {
-        await sock.sendMessage(ajid, { text });
+        await sock.sendMessage(ajid, { text: caption });
       }
     } catch (e) {
-      logger.warn({ err: e.message, adminId }, 'admin notify failed');
+      logger.warn({ err: e.message, adminId }, 'admin image notify failed');
     }
   }
 }
 
+/**
+ * Download a Baileys imageMessage stream while enforcing a strict byte limit
+ * during streaming so oversized images never cause OOM crashes.
+ */
+async function downloadImageWithLimit(imageMessage, maxBytes = MAX_IMAGE_SIZE_BYTES) {
+  const stream = await downloadContentFromMessage(imageMessage, 'image');
+  const chunks = [];
+  let totalBytes = 0;
+
+  for await (const chunk of stream) {
+    totalBytes += chunk.length;
+    if (totalBytes > maxBytes) {
+      if (typeof stream.destroy === 'function') stream.destroy();
+      return { ok: false, reason: 'too_large' };
+    }
+    chunks.push(chunk);
+  }
+
+  return { ok: true, buffer: Buffer.concat(chunks) };
+}
+
 async function handleImageMessage(sock, msg, jid) {
   try {
-    const imageMessage = msg?.message?.imageMessage;
+    const innerMessage = unwrapMessage(msg?.message);
+    const imageMessage = innerMessage?.imageMessage;
     if (!imageMessage) {
       logger.warn({ jid }, 'handleImageMessage called without imageMessage');
       return;
@@ -45,10 +67,12 @@ async function handleImageMessage(sock, msg, jid) {
     if (state?.step === 'AWAITING_WITHDRAW') {
       let buf = Buffer.alloc(0);
       try {
-        const stream = await downloadContentFromMessage(imageMessage, 'image');
-        const chunks = [];
-        for await (const chunk of stream) chunks.push(chunk);
-        buf = Buffer.concat(chunks);
+        const dl = await downloadImageWithLimit(imageMessage);
+        if (!dl.ok && dl.reason === 'too_large') {
+          await sock.sendMessage(jid, { text: templates.fileTooLarge(lang) });
+          return;
+        }
+        buf = dl.buffer;
       } catch (e) {
         logger.warn({ err: e.message }, 'withdrawal proof image download failed');
       }
@@ -58,16 +82,7 @@ async function handleImageMessage(sock, msg, jid) {
         `💸 *Withdrawal proof image*\n👤 From: ${jid}` +
         (caption ? `\n📝 Caption: ${caption}` : '');
 
-      const adminIds = config.ADMIN_IDS || [];
-      for (const a of adminIds) {
-        const ajid = `${a}@s.whatsapp.net`;
-        try {
-          if (buf.length) await sock.sendMessage(ajid, { image: buf, caption: note });
-          else await sock.sendMessage(ajid, { text: note });
-        } catch (e) {
-          logger.warn({ err: e.message, a }, 'admin withdraw-image notify failed');
-        }
-      }
+      await sendImageToAdmins(sock, buf, note);
 
       await sock.sendMessage(jid, {
         text:
@@ -89,30 +104,15 @@ async function handleImageMessage(sock, msg, jid) {
       return;
     }
 
-    // ── Image download — enforce size limit during streaming ──
+    // ── Image download — enforce 5MB size limit during streaming ──
     let buffer;
     try {
-      const stream = await downloadContentFromMessage(imageMessage, 'image');
-      const chunks = [];
-      let totalBytes = 0;
-      let tooLarge = false;
-
-      for await (const chunk of stream) {
-        totalBytes += chunk.length;
-        if (totalBytes > MAX_IMAGE_SIZE_BYTES) {
-          tooLarge = true;
-          if (typeof stream.destroy === 'function') stream.destroy();
-          break;
-        }
-        chunks.push(chunk);
-      }
-
-      if (tooLarge) {
+      const dl = await downloadImageWithLimit(imageMessage);
+      if (!dl.ok && dl.reason === 'too_large') {
         await sock.sendMessage(jid, { text: templates.fileTooLarge(lang) });
         return;
       }
-
-      buffer = Buffer.concat(chunks);
+      buffer = dl.buffer;
     } catch (e) {
       logger.error({ err: e.message }, 'Image download failed');
       await sock.sendMessage(jid, { text: '❌ Slip download error. නැවත Slip photo එවන්න.' });
@@ -170,7 +170,7 @@ async function handleImageMessage(sock, msg, jid) {
       );
     }
 
-    await notifyAdminsWithImage(sock, result.deposit, buffer);
+    await sendImageToAdmins(sock, buffer, templates.adminNewDeposit(result.deposit));
 
     if (!result.needsPlayerId) {
       await sock.sendMessage(jid, { text: templates.depositReceived(result.deposit, result.lang) });

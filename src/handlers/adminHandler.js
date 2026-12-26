@@ -5,7 +5,15 @@ const { depositModule, withdrawalModule } = require('../modules');
 const adminService = require('../services/adminService');
 const bankService = require('../services/bankService');
 
-const BROADCAST_DELAY_MS = 300; // avoid WhatsApp rate-limiting
+const BROADCAST_MIN_DELAY_MS = 1500; // anti-ban minimum delay between broadcast messages
+const BROADCAST_MAX_DELAY_MS = 3000; // anti-ban maximum jitter delay
+
+function _broadcastJitterMs() {
+  return (
+    BROADCAST_MIN_DELAY_MS +
+    Math.floor(Math.random() * (BROADCAST_MAX_DELAY_MS - BROADCAST_MIN_DELAY_MS + 1))
+  );
+}
 
 async function handleAdminCommand(sock, msg, jid, text) {
   if (!adminService.isAdmin(jid)) {
@@ -168,6 +176,10 @@ async function handleAdminCommand(sock, msg, jid, text) {
       let sent = 0;
       let failed = 0;
 
+      await sock.sendMessage(jid, {
+        text: `📢 Broadcasting to ${userJids.length} users (with anti-ban pacing)...`
+      });
+
       for (const userJid of userJids) {
         try {
           await sock.sendMessage(userJid, { text: message });
@@ -176,7 +188,7 @@ async function handleAdminCommand(sock, msg, jid, text) {
           failed++;
           logger.warn({ err: e.message, userJid }, 'broadcast send failed');
         }
-        await new Promise((r) => setTimeout(r, BROADCAST_DELAY_MS));
+        await new Promise((r) => setTimeout(r, _broadcastJitterMs()));
       }
 
       adminService.logAction(jid, 'broadcast', String(userJids.length), message.slice(0, 120));
